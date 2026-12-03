@@ -1,0 +1,13 @@
+*
+!requirements.txt
+!server.py
+!buddy_auth.py
+!buddy_notify.py
+!buddy_sched.py
+!web/index.html
+!web/app.js
+!web/roborock-buddy-card.js
+!web/manifest.webmanifest
+!web/sw.js
+!web/offline.html
+!web/icons

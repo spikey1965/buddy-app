@@ -1,0 +1,14 @@
+# Buddy - a robot vacuum app for Roborock (unofficial). https://github.com/spikey1965/buddy-app
+services:
+  buddy:
+    image: ghcr.io/spikey1965/buddy-app:latest
+    container_name: buddy
+    restart: unless-stopped
+    ports:
+      - "8797:8797"              # open http://<this-machine>:8797
+    environment:
+      TZ: Europe/London          # your time zone: programmes run on this clock
+      # DEVICES: duid1,duid2     # optional: only show these robots
+    volumes:
+      - ./data:/data             # sign-ins, settings and programmes
+    # user: "1000:1000"          # optional: run as your own user (the data folder must belong to it)
