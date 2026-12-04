@@ -1,5 +1,7 @@
 # Buddy
 
+[![Build image](https://github.com/spikey1965/buddy-app/actions/workflows/docker.yml/badge.svg?branch=main)](https://github.com/spikey1965/buddy-app/actions/workflows/docker.yml) [![Release](https://img.shields.io/github/v/release/spikey1965/buddy-app?include_prereleases)](https://github.com/spikey1965/buddy-app/releases) [![Docker image](https://img.shields.io/badge/ghcr.io-buddy--app-2496ED?logo=docker&logoColor=white)](https://github.com/spikey1965/buddy-app/pkgs/container/buddy-app) [![Licence: MIT](https://img.shields.io/github/license/spikey1965/buddy-app)](https://github.com/spikey1965/buddy-app/blob/main/LICENSE) [![Stars](https://img.shields.io/github/stars/spikey1965/buddy-app?style=flat)](https://github.com/spikey1965/buddy-app/stargazers) [![Setup guide](https://img.shields.io/badge/guide-mymediabuild.uk-2bc6b4)](https://mymediabuild.uk/roborock-app-docker/) [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/bobgreggr)
+
 **A robot vacuum app for Roborock, without Home Assistant.** Beta.
 
 Buddy runs in Docker on your own server and gives you the [Roborock Buddy Card](https://github.com/spikey1965/ha-roborock-buddy-card) as a web app for your phone, tablet or computer: start a clean, pick rooms on the map, set suction and mop, see the dock, and run cleaning programmes on a timetable, with notifications.
