@@ -26,7 +26,7 @@ for n in ("roborock", "aiomqtt"):
 
 DEVICES = [d.strip() for d in os.environ.get("DEVICES", os.environ.get("DEVICE", "")).split(",") if d.strip()]
 DATA = Path(os.environ.get("DATA", "/data")); DATA.mkdir(parents=True, exist_ok=True)
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 SESSION_FILE = Path(os.environ.get("HOME", str(DATA))) / ".roborock"
 WEB = Path(__file__).parent / "web"
 
@@ -219,13 +219,20 @@ class Robot:
                     if n % 60 == 0 and n:
                         await self.refresh_all()
                 self.err = ""
+                if self.fails >= 2:
+                    log.info("%s reachable again after %d failed tries", self.name, self.fails)
                 if self.offline_sent:
                     await NOTIFY.send("offline", f"{self.name} is back", "Buddy can reach it again.", 3)
                 self.fail_since = None; self.offline_sent = False; self.fails = 0
                 await self.events()
             except Exception as e:  # keep serving the last good state
-                self.err = str(e); log.warning("%s refresh failed: %s", self.name, e)
+                self.err = str(e)
                 self.fail_since = self.fail_since or time.time(); self.fails += 1
+                if self.fails == 1:
+                    log.warning("%s refresh failed: %s", self.name, e)
+                elif self.fails % 12 == 0:   # about once an hour once backed off, not every try
+                    log.warning("%s still unreachable: %d tries since %s (last: %s)", self.name, self.fails,
+                                time.strftime("%H:%M", time.localtime(self.fail_since)), str(e)[:120])
                 if self.fails % 6 == 0:   # keeps failing: connect again from scratch (new session if every robot is failing)
                     if ROBOTS and all(r.fails >= 6 for r in ROBOTS.values()):
                         log.warning("every robot failing: new Roborock session"); await HUB.reset()
@@ -235,7 +242,13 @@ class Robot:
                     self.offline_sent = True
                     await NOTIFY.send("offline", f"Can't reach {self.name}", f"Buddy hasn't been able to reach it for 10 minutes ({e}).", 6)
             n += 1
-            await asyncio.sleep(5 if (self.ok and self.busy()) else 30)
+            await asyncio.sleep(self.retry_delay())
+
+    def retry_delay(self):
+        """5 s while cleaning, 30 s normally; when the robot keeps failing, back off 60/120/240 s up to 5 min."""
+        if self.fails >= 4:
+            return min(300, 30 * 2 ** (self.fails - 3))
+        return 5 if (self.ok and self.busy()) else 30
 
     # ---------- Home-Assistant-shaped view ----------
     def hass(self):
