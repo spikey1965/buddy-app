@@ -62,4 +62,4 @@ The tests use a pretend robot and clock; no robot moves.
 
 ## Licence
 
-MIT. Made by [My Media Build](https://mymediabuild.uk).
+AGPL-3.0-or-later, see [LICENSE](LICENSE). Up to and including v0.3.2 it was released under the MIT licence. Made by [My Media Build](https://mymediabuild.uk).
