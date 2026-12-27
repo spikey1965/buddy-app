@@ -71,13 +71,13 @@ function makeRobot(info) {
   r.panel = document.createElement("section"); r.panel.className = "panel"; r.panel.setAttribute("role", "tabpanel");
   r.msg = document.createElement("p"); r.msg.className = "msg"; r.card = document.createElement("roborock-buddy-card");
   r.panel.append(r.msg, r.card); cards.append(r.panel);
-  r.callService = async (domain, service, data, target) => { await post(base + "call", { domain, service, data, target }); await refresh(r); };
+  r.callService = async (domain, service, data, target) => { await post(base + "call", { domain, service, data, target, floor: r.last?.floor_id }); await refresh(r); };
   r.callWS = async m => (await post(base + "ws", m)).result;
   // the card's Schedule tab talks to Home Assistant's automation config API; here the app keeps the programmes
   r.callApi = async (method, path, body) => {
     const m = /^config\/automation\/config\/([a-z0-9_]+)$/.exec(path);
     if (!m) throw { status_code: 404, message: "not supported" };
-    const res = await fetch(base + "automation/" + m[1], { method, cache: "no-store", headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+    const res = await fetch(base + "automation/" + m[1] + (method === "POST" && r.last?.floor_id !== undefined ? "?floor=" + encodeURIComponent(r.last.floor_id) : ""), { method, cache: "no-store", headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
     const j = await res.json().catch(() => ({}));
     if (res.status === 401) { showSignIn(); throw { status_code: 401, message: "Please sign in." }; }
     if (!res.ok) throw { status_code: res.status, message: j.message || `Error ${res.status}`, body: j };
@@ -101,7 +101,7 @@ async function refresh(r) {
     if (res.status === 401) return showSignIn();
     if (!res.ok) { r.tab.querySelector("small").textContent = "Connecting…"; return; }
     r.last = j;
-    if (!r.configured) { r.card.setConfig({ name: Object.values(j.devices)[0]?.name_by_user || undefined, entity: j.vacuum, ...(j.map ? { map: j.map } : {}), ...(j.dock ? { dock: j.dock } : {}) }); r.configured = true; }
+    if (!r.configured || r.floor !== j.map) { r.floor = j.map; r.card.setConfig({ name: Object.values(j.devices)[0]?.name_by_user || undefined, entity: j.vacuum, ...(j.map ? { map: j.map, floor_id: j.floor_id || "" } : {}), ...(j.dock ? { dock: j.dock } : {}) }); r.configured = true; }
     r.msg.textContent = j.error ? "Can't reach the robot right now (" + j.error + "). Showing the last known state." : "";
     updateTab(r); push(r); msg.textContent = ""; msg.className = "";
   } catch (e) { msg.textContent = "Can't reach Buddy. Are you on your home network?"; msg.className = "bad"; }

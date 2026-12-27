@@ -9,7 +9,7 @@
 // Two looks, both free: clean (default, follows your theme) or cartoon (friendly face) - style: clean | cartoon, or Settings > Look
 // type: custom:roborock-buddy-card   (every option is optional - see the README)
 // Languages: English, Spanish and German. It follows Home Assistant's language, or set  language: es | de | en
-const ROBOROCK_BUDDY_VERSION = "1.1.1";
+const ROBOROCK_BUDDY_VERSION = "1.1.2";
 
 // Roborock's own replacement intervals, in hours
 const LIFE = { main_brush: ["Main brush", 300, "mdi:brush"], side_brush: ["Side brush", 200, "mdi:fan"], filter: ["Filter", 150, "mdi:air-filter"],
@@ -836,7 +836,7 @@ class RobotVacCard extends HTMLElement {
           <div class="sceneinfo"><div id="dockbox" hidden><div class="lbl">Dock</div><div class="chips" id="dock2"></div></div><div class="lbl">Care</div><div class="life" id="life"></div></div></div>
           <div class="lbl">Rooms</div><div class="rooms" id="rooms"><span class="setup">Loading rooms…</span></div>
           <div class="gorow"><button class="go" id="clean" disabled><ha-icon icon="mdi:gesture-tap"></ha-icon><span id="cleanT">Pick rooms to clean</span></button><button class="zbtn" id="zoneBtn" hidden title="Draw boxes on the map and clean just those"><ha-icon icon="mdi:selection-drag"></ha-icon><span>Zone</span></button></div>
-          <div class="map" id="map"><span class="none">No map yet. Let the robot finish a mapping run${this._config.where ? " " + esc(this._config.where) : ""}.</span></div></div>
+          <div class="map" id="map">${this._noMap()}</div></div>
         <div class="ctrls">
           <div class="acts">
             <button class="main" id="start"><ha-icon id="startI" icon="mdi:play"></ha-icon><span id="startT">Clean all</span></button>
@@ -959,6 +959,33 @@ class RobotVacCard extends HTMLElement {
   // one robot, two floors. config map: "Map 1" pins this card to a map (rooms + image) and loads that map before
   // cleaning (room ids are reused across maps); carry: true = refuse while docked (it has to be carried there);
   // mode: "vacuum" = set cleaning_mode first (e.g. no dock on that floor to wash the mops)
+  // 1.2.2: which floor's map to show: the one the card is pinned to, or the one the robot has loaded. Home Assistant calls each map picture
+  // by its floor's name ("Dusty Upstairs", image.dusty_upstairs), or "Map 1" when it has none; the selected map uses the same names.
+  _floor() {
+    const cur = this._st(this._find("select", /selected_map/))?.state;
+    if (cur) this._floorCur = { v: this._v, cur };   // the select goes unavailable for a moment while a map loads: keep the last one
+    return this._config.map || (this._floorCur?.v === this._v ? this._floorCur.cur : "") || "";
+  }
+  _mapPick(imgs) {
+    if (imgs.length < 2) return imgs[0];
+    const h = this._hass, dv = h.devices?.[h.entities[this._v]?.device_id], dn = [dv?.name_by_user, dv?.name].filter(Boolean);
+    const plain = x => String(x || "").replace(/\u00df/g, "ss").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "_").replace(/^_|_$/g, "");
+    const fn = x => h.states[x.entity_id]?.attributes.friendly_name || "", only = l => (l.length === 1 ? l[0] : null);
+    const by = w => imgs.find(x => x.name === w || fn(x) === w || dn.some(d => fn(x) === `${d} ${w}`))
+      || only(imgs.filter(x => fn(x).endsWith(` ${w}`))) || (plain(w) && only(imgs.filter(x => x.entity_id.endsWith(`_${plain(w)}`))));
+    const want = this._floor(), N = this._mapN(), info = this._mapInfo?.key === this._floorKey() ? this._mapInfo : null;
+    return (want && by(want)) || (info?.name && by(info.name))
+      || [N, info?.flag].filter(n => n !== null && n !== undefined).map(n => imgs.find(x => x.entity_id.endsWith(`_map_${n}`))).find(Boolean) || imgs[0];
+  }
+  _floorKey() { return `${this._v}|${this._floor()}`; }
+  // the robot has another floor loaded: its room numbers and coordinates mean something else there, so nothing picked or drawn is carried over
+  _floorChanged() {
+    this._sel.clear(); this._linkRoom = null; this._linkMsg = ""; this._linkSkip?.clear();
+    if (this._zoning || this._rules) this._tool("rooms");
+    this._rlist = null; this._rdirty = false; this._anchor = null;
+    if (this._rooms) this._drawRooms();
+    this.shadowRoot.getElementById("rooms").innerHTML = ""; this._rooms = null;
+  }
   _mapN() { const m = String(this._config.map || "").match(/\d+/); return m ? Number(m[0]) : null; }
   async _prep() {
     const c = this._config, e = this.shadowRoot.getElementById("err");
@@ -976,21 +1003,24 @@ class RobotVacCard extends HTMLElement {
 
   // room names + segment ids from roborock.get_maps (a service that returns data)
   async _loadRooms() {
-    if (this._roomsLoading) return; this._roomsLoading = true;
+    if (this._roomsLoading) return; this._roomsLoading = true; this._roomsErr = "";
+    const key = this._roomsFloor = this._floorKey(), want = this._floor();
     try {
       const res = await this._hass.callWS({ type: "call_service", domain: "roborock", service: "get_maps",
         target: { entity_id: this._v }, return_response: true });
       const maps = res?.response?.[this._v]?.maps || [];
-      const cur = this._st(this._find("select", /selected_map/))?.state;
       const N = this._mapN();   // get_maps names can be "", so match "Map N" by flag (= map number)
-      const m = N !== null ? (maps.find(x => x.flag === N) || maps[N])
-        : (maps.find(x => x.name && x.name === cur) || maps.find(x => `Map ${x.flag}` === cur) || maps[0]);
+      const m = maps.find(x => x.name && x.name === want) || (N !== null ? (maps.find(x => x.flag === N) || maps[N])
+        : (maps.find(x => `Map ${x.flag}` === want) || maps[0]));
+      this._mapInfo = m ? { key, name: m.name || "", flag: m.flag } : null;
       const rooms = m?.rooms || {};
       this._rooms = Array.isArray(rooms) ? rooms.map(x => [String(x.id ?? x.segment_id), x.name]) : Object.entries(rooms);
       const skip = (this._config.skip || []).map(String);   // skip: [19] hides rooms (e.g. a bathroom that may be wet)
       this._rooms = this._rooms.filter(([id]) => !skip.includes(id));
     } catch (x) { this._rooms = []; this._roomsErr = x.message || String(x); }
-    this._roomsLoading = false; this._drawRooms();
+    this._roomsLoading = false;
+    if (this._roomsFloor !== this._floorKey()) { this._render(); return; }   // it changed floor while these were loading
+    this._drawRooms();
   }
   _movClose() { const ov = this.shadowRoot?.getElementById("mov"); if (ov) ov.hidden = true; if (this._rules || this._zoning) this._tool("rooms"); }
   _drawRooms() {
@@ -1121,7 +1151,9 @@ class RobotVacCard extends HTMLElement {
     }
     this._rulesDraw();
   }
-  _rulesKey() { return `${this._v}|${this._config.map || "map"}`; }
+  _noMap() { return `<span class="none">No map yet. Let the robot finish a mapping run${this._config.where ? " " + esc(this._config.where) : ""}.</span>`; }
+  // walls and no-go zones are kept per floor: "map" is the first one, as it was before 1.2.2
+  _rulesKey() { return `${this._v}|${this._config.map || (this._mapFirst === false ? this._mapEnt : "map")}`; }
   async _rulesLoad() {
     const h = this._hass;
     if (!this._rulesAll) this._rulesAll = await h.callWS({ type: "frontend/get_user_data", key: RULES_KEY }).then(x => x?.value || {}).catch(() => ({}));
@@ -1445,6 +1477,7 @@ class RobotVacCard extends HTMLElement {
     }
     if (!this._built) { this._build(); this._shownLook = this._look(); this._rooms = null; this._mapSrc = null; }   // a redrawn card loads its rooms and map again
     this._swapLook(); this._lookUI();
+    if (this._rooms && this._roomsFloor !== this._floorKey()) this._floorChanged();
     if (!this._rooms) this._loadRooms();
     const progKey = this._schedIds().join();   // (re)load programmes when they're added or removed anywhere
     if (progKey !== this._progKey && !this._progsLoading) { this._progKey = progKey; this._progsLoading = true; this._schedLoad().then(() => { this._progsLoading = false; this._schedStrip(); }); }
@@ -1485,14 +1518,18 @@ class RobotVacCard extends HTMLElement {
     const pg = r.getElementById("prog"); pg.hidden = !(v.state === "cleaning" && prog > 0);
     r.getElementById("progbar").style.width = `${Math.min(100, prog || 0)}%`;
 
-    const N = this._mapN(), imgs = Object.values(h.entities).filter(x => x.device_id === h.entities[this._v]?.device_id && x.entity_id.startsWith("image."));
-    const pick = (N !== null && imgs.find(x => x.entity_id.endsWith(`_map_${N}`))) || imgs[0];
+    const imgs = Object.values(h.entities).filter(x => x.device_id === h.entities[this._v]?.device_id && x.entity_id.startsWith("image."));
+    const pick = this._mapPick(imgs); this._mapFirst = !pick || pick === imgs[0];
     const map = this._st(pick?.entity_id); this._mapEnt = pick?.entity_id;
     const mapBox = r.getElementById("map");
+    if (!map && this._mapShown && this._mapShown !== this._mapEnt) {   // no picture for this floor yet: don't leave another floor's up
+      mapBox.innerHTML = this._noMap(); this._mapShown = null; this._mapSrc = null; this._mapCv = this._mapData = null;
+    }
     if (map?.attributes.entity_picture) {
       const src = `${map.attributes.entity_picture}&t=${encodeURIComponent(map.state)}`;
       let img = mapBox.querySelector("img");
       if (!img) { mapBox.innerHTML = `<span class="tag" id="tag"></span><div class="hint" id="maphint" hidden></div>`; img = document.createElement("img"); img.alt = "Map"; mapBox.prepend(img); }
+      this._mapShown = this._mapEnt;
       if (this._mapSrc !== src) { this._mapSrc = src; this._trimMap(src, img); }
       const tag = r.getElementById("tag"), live = v.state === "cleaning";
       tag.className = `tag${live ? " live" : ""}`;

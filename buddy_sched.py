@@ -69,12 +69,16 @@ class Scheduler:
         if not s or s["robot"] != duid: raise web.HTTPNotFound()
         return s["config"]
 
-    def put(self, duid, sid, cfg):
+    def put(self, duid, sid, cfg, page=None):
         if not re.fullmatch(r"[a-z0-9_]{1,120}", sid): raise ValueError("bad id")
         if not programme(cfg): raise ValueError("This doesn't look like a Buddy programme.")
         old = self.d.get(sid)
         if old and old["robot"] != duid: raise ValueError("That programme belongs to another robot.")
-        self.d[sid] = {"robot": duid, "config": cfg, "on": old.get("on", True) if old else True, "last": old.get("last") if old else None}
+        rooms = lambda c: [st.get("rooms") for st in (programme(c) or {}).get("steps") or []]
+        R = self.robots.get(duid); floor = getattr(R, "floor", None)
+        if old and rooms(old["config"]) == rooms(cfg): floor = old.get("floor")   # same rooms (a new time, say): still the floor it was made on
+        elif page is not None and hasattr(R, "floor_id") and page != R.floor_id(): raise ValueError("The robot has changed floor. Wait for the new map, then pick the rooms again.")
+        self.d[sid] = {"robot": duid, "floor": floor, "config": cfg, "on": old.get("on", True) if old else True, "last": old.get("last") if old else None}
         self.save(); log.info("saved programme %s (%s)", sid, cfg.get("alias"))
 
     def delete(self, duid, sid):
@@ -149,6 +153,10 @@ class Scheduler:
             if v != "docked":
                 log.info("%s skipped: robot is %s", name, v)
                 await self.notify.send("schedule", f"{name} skipped", f"{R.name} wasn't on its dock ({v}), so \"{name}\" didn't run.", 6); return
+            # its rooms belong to one floor, and only you know which floor the robot is standing on: never change the map by itself
+            if getattr(R, "wrong_floor", None) and R.wrong_floor(s.get("floor")):
+                log.info("%s skipped: another floor's map is loaded", name)
+                await self.notify.send("schedule", f"{name} skipped", f"{R.name} has another floor's map loaded, so \"{name}\" didn't run.", 6); return
             ents = R.hass()["states"]; V = R.hass()["vacuum"]
             def find(suffix): return next((e for e in ents if e.startswith("select.") and e.endswith(suffix)), None)
             cm, mi, mm = find("_cleaning_mode"), find("_mop_intensity"), find("_mop_mode")

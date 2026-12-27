@@ -26,7 +26,7 @@ for n in ("roborock", "aiomqtt"):
 
 DEVICES = [d.strip() for d in os.environ.get("DEVICES", os.environ.get("DEVICE", "")).split(",") if d.strip()]
 DATA = Path(os.environ.get("DATA", "/data")); DATA.mkdir(parents=True, exist_ok=True)
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 SESSION_FILE = Path(os.environ.get("HOME", str(DATA))) / ".roborock"
 WEB = Path(__file__).parent / "web"
 
@@ -92,6 +92,7 @@ class Robot:
         self.name = "Robot"; self.model = ""; self.rooms = {}; self.map_png = b""; self.map_stamp = ""
         self.pos = None; self.room_now = None; self.bounds = {}; self.summary = None; self.last = None; self.cons = {}
         self.ud = json.loads(self.userdata.read_text()) if self.userdata.exists() else {}
+        self.floor = None; self.floors = {}   # the map the robot has loaded (its number) and the names of all of them
         self.kind = None; self.q = None; self.map_id = None; self.updated = 0.0; self.lock = asyncio.Lock(); self.ok = False; self.err = ""
 
     # ---------- connection + refresh ----------
@@ -132,16 +133,77 @@ class Robot:
                 await self.refresh_map(); return
             c = self.p.consumables; await c.refresh()
             self.cons = {k: getattr(c, k) for k in ("main_brush_time_left", "side_brush_time_left", "filter_time_left", "sensor_time_left", "strainer_time_left")}
-            await self.p.rooms.refresh()
-            self.rooms = {r["segmentId"]: r.get("rawName") or f"Room {r['segmentId']}" for r in self.p.rooms.as_dict().get("rooms", [])}
+            if self.floor is None: self.rooms = await self.read_rooms()   # room names even when the first map answer is slow
             cs = self.p.clean_summary; await cs.refresh(); self.summary = cs
             self.last = getattr(cs, "last_clean_record", None)
+            await self.refresh_map(rooms=True)
+
+    # ---------- floors ----------
+    def floor_now(self):
+        """the number of the map the robot has loaded (None: it isn't saying)"""
+        return getattr(getattr(self.p, "status", None), "current_map", None) if self.kind == "v1" else None
+
+    def floor_changed(self):
+        f = self.floor_now(); return f is not None and self.floor is not None and f != self.floor
+
+    def floor_name(self, f=None):
+        """what the card knows a floor by. The first floor this app ever saw stays "Map 0", so everything saved for it stays with it."""
+        f = self.floor if f is None else f; base = self.ud.get("_floor_base")
+        if f is None or base is None or f == base or len(self.floors) == 1: return "Map 0"   # one map: always the same place, also after a new map got another number
+        n = self.floors.get(f) or f"Map {f}"; same = [x for x in self.floors if x != base and (self.floors[x] or f"Map {x}") == n]
+        return f"{n} (map {f})" if n == "Map 0" or len(same) > 1 else n
+
+    def floor_id(self): return "" if self.floor_name() == "Map 0" else f"floor_{self.floor}"
+
+    def wrong_floor(self, base_now):
+        """is the robot's loaded map another floor than this one? (a robot with one map only has one floor)"""
+        f = self.floor_now(); want = self.ud.get("_floor_base") if base_now is None else base_now
+        return len(self.floors) != 1 and None not in (f, want) and f != want
+
+    def check_page(self, dom, data, page):
+        """the page says which floor it's showing: its rooms, zones and walls only mean something on that one"""
+        c = str((data or {}).get("command", ""))
+        if page is not None and page != self.floor_id() and c in ("app_segment_clean", "app_zoned_clean", "app_goto_target", "save_map"):
+            raise ValueError("The robot has changed floor. Wait for the new map, then pick again.")
+
+    async def read_rooms(self):
+        await self.p.rooms.refresh()
+        return {r["segmentId"]: r.get("rawName") or f"Room {r['segmentId']}" for r in self.p.rooms.as_dict().get("rooms", [])}
+
+    async def load_floor(self, f):
+        """have the robot load another floor's map, then read that floor (call without the lock)"""
+        if self.busy(): raise ValueError("The robot is busy. Try again when it's back on the dock.")
+        async with self.lock:
+            await self.p.maps.set_current_map(f); log.info("%s: loading %s", self.name, self.floors.get(f) or f"map {f}")
+            for _ in range(5):
+                await asyncio.sleep(3); await self.refresh_status()
+                if self.floor_now() == f: break
+            else: raise ValueError("The robot didn't load that floor's map.")
             await self.refresh_map()
 
-    async def refresh_map(self):
-        if self.kind == "q7":
-            await asyncio.wait_for(self.p.map.refresh(), 40)   # map_content needs the current map id from here
-        m = self.p.map_content; await asyncio.wait_for(m.refresh(), 40)
+    async def refresh_map(self, rooms=False):
+        for _ in range(3):
+            f = self.floor_now(); new = self.kind == "v1" and f is not None and f != self.floor; names = None
+            if new or rooms and self.kind == "v1":
+                names = await self.read_rooms()
+                try:
+                    await asyncio.wait_for(self.p.maps.refresh(), 20); self.floors = {m.map_flag: (m.name or "").strip() for m in self.p.maps.map_info or []}
+                except Exception as e: log.info("%s: no list of floors: %s", self.name, str(e)[:120])
+            if self.kind == "q7":
+                await asyncio.wait_for(self.p.map.refresh(), 40)   # map_content needs the current map id from here
+            m = self.p.map_content; await asyncio.wait_for(m.refresh(), 40)
+            if len(self.floors) > 1:   # changed floor while this was read? then read it again
+                await self.refresh_status()
+                if self.floor_now() not in (None, f): continue
+            break
+        else: raise RuntimeError("the robot kept changing floor")
+        if new:
+            if self.ud.get("_floor_base") is None: self.ud["_floor_base"] = f; self.save()
+            if self.floor is not None:
+                log.info("%s changed floor: %s", self.name, self.floors.get(f) or f"map {f}")
+                self.map_png = b""; self.pos = None; self.room_now = None; self.bounds = {}
+            self.floor = f
+        if names is not None: self.rooms = names
         if m.image_content:
             self.map_png = m.image_content; self.map_stamp = datetime.now(timezone.utc).isoformat()
         md = m.map_data
@@ -214,7 +276,7 @@ class Robot:
                 else:
                     async with self.lock:
                         await self.refresh_status()
-                        if self.busy() and n % 3 == 0:
+                        if self.floor_changed() or self.busy() and n % 3 == 0:
                             await self.refresh_map()
                     if n % 60 == 0 and n:
                         await self.refresh_all()
@@ -298,15 +360,17 @@ class Robot:
         put(f"select.{s}_cleaning_mode", st.current_cleaning_mode_name, "cleaning_mode", options=[m.value for m in st.cleaning_mode_options])
         put(f"select.{s}_mop_intensity", st.water_mode_name, "mop_intensity", options=list(st.water_mode_mapping.values()))
         put(f"select.{s}_mop_mode", st.mop_route_name, "mop_mode", options=list(st.mop_route_mapping.values()))
-        put(f"select.{s}_selected_map", "Map 0", "selected_map", options=["Map 0"])
+        floor = self.floor_name(); other = floor != "Map 0"   # other: not the floor this app started with
+        put(f"select.{s}_selected_map", floor, "selected_map", options=[self.floor_name(f) for f in self.floors] if len(self.floors) > 1 else [floor])
         if self.map_png:
-            put(f"image.{s}_map_0", self.map_stamp, None, friendly_name=f"{self.name} Map 0", entity_picture=f"api/r/{self.duid}/map.png?m=0")
+            shown = (self.floors.get(self.floor) or f"Map {self.floor}") if len(self.floors) > 1 else "Map 0"
+            put(f"image.{s}_floor_{self.floor}" if other else f"image.{s}_map_0", self.map_stamp, None, friendly_name=f"{self.name} {shown}", entity_picture=f"api/r/{self.duid}/map.png?m={self.floor if other else 0}")
         devices = {D: {"id": D, "name": self.dev.name if self.dev else self.name, "name_by_user": self.ud.get("_name"), "model": self.model, "manufacturer": "Roborock"}}
         # which dock picture the card draws: HA's entities can't tell, the robot's dock_type can (groups as in python-roborock device_features)
         dt = getattr(st, "dock_type", None)
         dock = "charger" if dt in (None, DT.unknown, DT.o0_dock) else "empty" if dt in (DT.o1_dock, DT.oc_dock) else "wash"
         S.update(SCHED.states_for(self.duid))
-        return {"states": S, "entities": E, "devices": devices, "vacuum": V, "error": self.err, "rooms": self.rooms, "map": "Map 0",
+        return {"states": S, "entities": E, "devices": devices, "vacuum": V, "error": self.err, "rooms": self.rooms, "map": floor, "floor_id": self.floor_id(),
                 "dock": dock, "dock_type": getattr(dt, "name", None)}
 
     def hass_q7(self):
@@ -378,6 +442,9 @@ class Robot:
                 return await self.cmd(C.SET_CUSTOM_MODE, [code])
             if svc == "send_command":
                 c = data.get("command")
+                if c in ("app_segment_clean", "app_zoned_clean", "app_goto_target"):   # these mean another place on another floor
+                    async with self.lock: await self.refresh_status()
+                    if self.floor_changed(): raise ValueError("The robot has changed floor. Wait for the new map, then pick again.")
                 if c in ("app_segment_clean", "app_zoned_clean", "app_goto_target", "app_start", "app_pause", "app_stop", "app_charge", "find_me"):
                     return await self.cmd(c, data.get("params"))
                 if c == "save_map":
@@ -397,7 +464,10 @@ class Robot:
                 if code is None: raise ValueError(f"unknown mop mode {opt}")
                 return await self.cmd(C.SET_MOP_MODE, [code])
             if eid.endswith("_selected_map"):
-                return "ok"  # one map only in stage 2
+                f = next((x for x in self.floors if self.floor_name(x) == opt), None)
+                if opt == self.floor_name(): return "ok"
+                if f is None: raise ValueError(f"unknown floor {opt}")
+                await self.load_floor(f); return "ok"
         if dom == "input_number":
             return "ok"
         raise ValueError(f"{dom}.{svc} isn't supported")
@@ -448,7 +518,7 @@ class Robot:
             async with self.lock: await self.refresh_map()
             return {"response": {self.hass()["vacuum"]: self.pos or {}}}
         if t == "call_service" and m.get("service") == "get_maps":
-            nm = f"Map {getattr(self.q, 'current_map_id', '')}" if self.kind == "q7" else "Map 0"
+            nm = f"Map {getattr(self.q, 'current_map_id', '')}" if self.kind == "q7" else self.floor_name()
             return {"response": {self.hass()["vacuum"]: {"maps": [{"flag": 0, "name": nm, "rooms": {str(k): v for k, v in self.rooms.items()}}]}}}
         raise ValueError(f"{t} {m.get('service', '')} isn't supported")
 
@@ -509,6 +579,7 @@ async def j_hass(req):
 async def j_call(req):
     R = robot(req); b = await req.json()
     try:
+        R.check_page(b.get("domain"), b.get("data"), b.get("floor"))
         await R.call(b.get("domain"), b.get("service"), b.get("data"), b.get("target"))
         if b.get("domain") != "automation":
             await asyncio.sleep(1.5)
@@ -531,7 +602,7 @@ async def j_auto(req):
     R = robot(req); sid = req.match_info["sid"]
     try:
         if req.method == "GET": return web.json_response(SCHED.get(R.duid, sid))
-        if req.method == "POST": SCHED.put(R.duid, sid, await req.json()); return web.json_response({"result": "ok"})
+        if req.method == "POST": SCHED.put(R.duid, sid, await req.json(), page=req.query.get("floor")); return web.json_response({"result": "ok"})
         if req.method == "DELETE": SCHED.delete(R.duid, sid); return web.json_response({"result": "ok"})
     except web.HTTPNotFound:
         return web.json_response({"message": "not found"}, status=404)
